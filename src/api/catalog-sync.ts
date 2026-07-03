@@ -1,42 +1,56 @@
 /**
- * Catalog sync — upgrade an existing Tags property to the current
- * standard catalog without re-running the full orchestrator.
+ * Catalog sync — bring an existing Tags property up to the current standard
+ * catalog without re-running the full orchestrator.
  *
- * Problem this solves: when the standard DE/rule catalog grows between
- * MCP versions (e.g. v1.1 added `Page - Type` + `Target - Send Event
- * Data` DEs; v1.3 reshapes the page-load rule), properties created
- * under an older MCP version don't auto-acquire the new resources.
- * The orchestrator's idempotency-by-name correctly skips existing
- * items, but never KNOWS to add the new ones — because it doesn't
- * compare full catalogs.
+ * v1.6 update: added `resourceUpdateMode: "skip" | "update"` to fix the
+ * class of problem where a property was set up with earlier-version
+ * templates (wrong data-layer flavor, wrong guided-event value) and the
+ * consultant can't get the fixed templates onto the property without
+ * either abandoning the property or hand-deleting resources.
  *
- * `sync_property_catalog` makes this explicit: pass a property ID,
- * the tool figures out what's missing from the standard catalog,
- * and only adds the gaps. Existing DEs and rules are untouched.
+ *   • "skip" (default, backward-compatible) — existing DEs / rules are
+ *     left untouched by name. Only missing items get created. Matches
+ *     v1.3 behavior. Safe on every property, ever.
+ *   • "update" — existing DEs get PATCHed to the current template
+ *     settings (resource ID preserved so any library references stay
+ *     valid — the next build picks up the new head revision). The
+ *     page-load rule is DELETED and re-CREATED (rule_component-level
+ *     updates require more moving parts than the MVP warrants).
  *
  * Limits (honest):
- *   - Doesn't UPDATE existing DEs / rules. If you previously set the
- *     page-load rule to use DOM Ready (v1.2) and v1.3 changes it to
- *     Library Loaded, this tool sees "rule exists" and leaves it.
- *     To upgrade in place, delete the old rule via Reactor first.
- *   - Doesn't touch the Web SDK extension settings. To update
- *     prehiding scope or consent mode, re-run `install_websdk_extension`
- *     directly.
- *   - Same revision-model gotcha as everywhere else: the new DEs/rules
- *     this tool adds are HEAD revisions. Re-run `create_dev_library`
- *     after to publish them into a build.
+ *   - "recreate" mode (delete-and-recreate DEs) is not in v1.6 — DELETE
+ *     on a DE currently referenced by a published library revision has
+ *     tenant-specific semantics we haven't tested. PATCH is safer.
+ *   - Rule component-level updates aren't implemented — the whole rule
+ *     is dropped and rebuilt. If you had custom conditions or actions
+ *     on the standard page-load rule, they will be lost on "update".
+ *     Same-shape re-creation is fine; anything you customized in the
+ *     Reactor UI, save first.
+ *   - Doesn't touch the Web SDK extension settings. Use
+ *     `install_websdk_extension` for those.
  */
 
-import { reactorPaginate } from "./reactor-client.js";
+import {
+  reactorPaginate,
+  reactorRequest,
+  ensureSettingsString,
+  type JsonApiResource,
+  type JsonApiSingleResponse,
+} from "./reactor-client.js";
 import {
   createStandardDataElements,
   createStandardRules,
 } from "./setup.js";
-import type { DataElementSelection, PageLoadCondition } from "./templates.js";
+import {
+  standardDataElements,
+  type DataElementSelection,
+  type DataLayerFlavor,
+  type PageLoadCondition,
+} from "./templates.js";
+import { log } from "../log.js";
 
 // Local copies of category names — keep in sync with templates.ts
-// DECategory if it grows. We mirror here to avoid pulling unused
-// type re-exports into the runtime path.
+// DECategory if it grows.
 const ALL_CATEGORIES = [
   "pageContext",
   "identity",
@@ -46,31 +60,48 @@ const ALL_CATEGORIES = [
   "orderTracking",
 ] as const;
 
+export type ResourceUpdateMode = "skip" | "update";
+
 export interface SyncCatalogInput {
   propertyId: string;
   /**
-   * Data-layer paths for any DEs that don't exist yet and need creating.
-   * Existing DEs are NOT modified — these paths only affect newly-added
-   * DEs.
+   * Data-layer paths threaded through when creating NEW DEs and, when
+   * resourceUpdateMode:"update", also used to regenerate settings on
+   * existing DEs.
    */
   pageNamePath?: string;
   crmIdPath?: string;
   orderIdPath?: string;
   orderTotalPath?: string;
+  /** v1.5 — data-layer flavor. Same semantics as `setup_target_websdk`. */
+  dataLayerFlavor?: DataLayerFlavor;
+  /** v1.5 — event name for GTM flavor. Default "pageView". */
+  gtmEventName?: string;
+  /**
+   * v1.6 — how to handle DEs / rules that already exist on the property.
+   *
+   *   • "skip" (default) — backward-compatible. Only add missing items.
+   *   • "update" — PATCH existing DEs to current template settings;
+   *     DELETE + recreate the page-load rule if it exists.
+   *
+   * Use "update" when a previous setup used stale templates (e.g. wrong
+   * data-layer flavor, pre-v1.5 guided-event value) and you want the
+   * current version's templates applied without recreating the property.
+   */
+  resourceUpdateMode?: ResourceUpdateMode;
   /**
    * Selection passed through to createStandardDataElements / Rules.
    * Default: enable all DE categories except orderTracking; include
-   * the page-load rule. To force ONLY new items, the underlying
-   * helpers' idempotency-by-name handles it.
+   * the page-load rule.
    */
   dataElementSelection?: DataElementSelection;
   /** v1.3 — gate page-load rule on conditions if added. */
   pageLoadConditions?: PageLoadCondition[];
   /** v1.3 — opt out of page-load rule creation. Default true. */
   includePageLoadRule?: boolean;
-  /** Include order-confirmation rule. Default false (matches orchestrator). */
+  /** Include order-confirmation rule. Default false. */
   includeOrderRule?: boolean;
-  /** Don't try to rebuild the dev library after sync. Default true (auto-rebuild). */
+  /** Don't try to rebuild the dev library after sync. Default true. */
   rebuildDevLibraryAfter?: boolean;
 }
 
@@ -82,10 +113,12 @@ export interface SyncCatalogResult {
   };
   data_elements: {
     added: Array<{ name: string; id: string }>;
+    updated: Array<{ name: string; id: string }>;
     skipped_existing: Array<{ name: string; id: string }>;
   };
   rules: {
     added: Array<{ name: string; ruleId: string; components: number }>;
+    updated: Array<{ name: string; ruleId: string; components: number }>;
     skipped_existing: Array<{ name: string; reason: string }>;
   };
   next_steps: string[];
@@ -95,9 +128,6 @@ export interface SyncCatalogResult {
 async function resolveExtIds(
   propertyId: string
 ): Promise<{ alloyExtId: string; coreExtId: string }> {
-  // Filter to HEAD revisions (revision_number=0). The revisioned
-  // instances Reactor mints during builds are pinned to specific
-  // package versions and aren't useful targets for new DE/rule POSTs.
   const exts = await reactorPaginate<{
     name?: string;
     extension_package_name?: string;
@@ -119,23 +149,61 @@ async function resolveExtIds(
   return { alloyExtId: alloy.id, coreExtId: core.id };
 }
 
+// ── PATCH an existing data element's settings in place ─────
+/**
+ * PATCHes the head revision (revision_number:0) of a data element with
+ * new settings. Preserves the resource ID, so any library that has the
+ * OLD head's revision still works — the next library build will mint a
+ * new stable revision from the updated head.
+ */
+async function updateDataElementSettings(
+  deId: string,
+  newSettings: string
+): Promise<void> {
+  await reactorRequest(`/data_elements/${deId}`, {
+    method: "PATCH",
+    body: {
+      data: {
+        id: deId,
+        type: "data_elements",
+        attributes: { settings: ensureSettingsString(newSettings) },
+      },
+    },
+  });
+}
+
+// ── DELETE a rule (used only in update mode for the page-load rule) ─
+async function deleteRule(ruleId: string): Promise<void> {
+  await reactorRequest(`/rules/${ruleId}`, { method: "DELETE" });
+}
+
 // ── Public ──────────────────────────────────────────────────
 export async function syncPropertyCatalog(
   input: SyncCatalogInput
 ): Promise<SyncCatalogResult> {
-  // Snapshot baseline counts for the report
+  const updateMode: ResourceUpdateMode = input.resourceUpdateMode ?? "skip";
+
+  // Snapshot baseline: existing DEs (by name) + rules (by name)
   const [existingDes, existingRules] = await Promise.all([
-    reactorPaginate(`/properties/${input.propertyId}/data_elements`, {
-      params: { "filter[revision_number]": "EQ 0" },
-    }),
-    reactorPaginate(`/properties/${input.propertyId}/rules`, {
-      params: { "filter[revision_number]": "EQ 0" },
-    }),
+    reactorPaginate<{ name?: string }>(
+      `/properties/${input.propertyId}/data_elements`,
+      { params: { "filter[revision_number]": "EQ 0" } }
+    ),
+    reactorPaginate<{ name?: string }>(
+      `/properties/${input.propertyId}/rules`,
+      { params: { "filter[revision_number]": "EQ 0" } }
+    ),
   ]);
   const existingDeIdsByName = new Map<string, string>(
     existingDes.map((d) => [
       (d.attributes as { name?: string }).name ?? "",
       d.id,
+    ])
+  );
+  const existingRuleIdsByName = new Map<string, string>(
+    existingRules.map((r) => [
+      (r.attributes as { name?: string }).name ?? "",
+      r.id,
     ])
   );
   const before = {
@@ -145,7 +213,75 @@ export async function syncPropertyCatalog(
 
   const { alloyExtId, coreExtId } = await resolveExtIds(input.propertyId);
 
-  // ── 1. Data elements ──
+  // ── 1. Update phase (only runs when resourceUpdateMode:"update") ──
+  //
+  // We regenerate the standard catalog with the caller's current
+  // flavor + paths, then walk it: any DE that exists on the property
+  // by name gets its settings PATCHed to match. New DEs fall through
+  // to the create phase below.
+  const updatedDes: Array<{ name: string; id: string }> = [];
+  const updatedRules: Array<{
+    name: string;
+    ruleId: string;
+    components: number;
+  }> = [];
+
+  if (updateMode === "update") {
+    const targetCatalog = standardDataElements({
+      pageNamePath:
+        input.pageNamePath ?? "digitalData.page.pageInfo.pageName",
+      crmIdPath:
+        input.crmIdPath ??
+        "digitalData.user[0].profile[0].profileInfo.profileID",
+      orderIdPath: input.orderIdPath,
+      orderTotalPath: input.orderTotalPath,
+      dataLayerFlavor: input.dataLayerFlavor,
+      gtmEventName: input.gtmEventName,
+      selection: input.dataElementSelection ?? {
+        pageContext: true,
+        identity: true,
+        targetProfile: true,
+        xdm: true,
+        environment: true,
+        orderTracking: false,
+      },
+    });
+
+    for (const targetDe of targetCatalog) {
+      const existingId = existingDeIdsByName.get(targetDe.name);
+      if (!existingId) continue; // will be created by the phase-2 create call
+      try {
+        await updateDataElementSettings(existingId, targetDe.settings);
+        updatedDes.push({ name: targetDe.name, id: existingId });
+      } catch (err) {
+        log.warn(
+          `sync_property_catalog: PATCH failed for DE "${targetDe.name}" (${existingId}) — leaving existing settings. Error: ${(err as Error).message}`
+        );
+      }
+    }
+
+    // Page-load rule refresh — DELETE existing (if present), then let
+    // the phase-2 create call recreate it with the current template.
+    if (input.includePageLoadRule !== false) {
+      const pageLoadRuleName = "All Pages - Target WebSDK - Page Load";
+      const existingRuleId = existingRuleIdsByName.get(pageLoadRuleName);
+      if (existingRuleId) {
+        try {
+          await deleteRule(existingRuleId);
+          existingRuleIdsByName.delete(pageLoadRuleName);
+          log.info(
+            `sync_property_catalog: deleted stale page-load rule (${existingRuleId}) — will recreate with current templates`
+          );
+        } catch (err) {
+          log.warn(
+            `sync_property_catalog: DELETE failed for page-load rule (${existingRuleId}). Rule will be treated as skipped-existing. Error: ${(err as Error).message}`
+          );
+        }
+      }
+    }
+  }
+
+  // ── 2. Create phase — same as pre-v1.6, backfills missing items ──
   const desRes = await createStandardDataElements({
     propertyId: input.propertyId,
     alloyExtensionId: alloyExtId,
@@ -157,11 +293,9 @@ export async function syncPropertyCatalog(
       "digitalData.user[0].profile[0].profileInfo.profileID",
     orderIdPath: input.orderIdPath,
     orderTotalPath: input.orderTotalPath,
+    dataLayerFlavor: input.dataLayerFlavor,
+    gtmEventName: input.gtmEventName,
     selection: input.dataElementSelection ?? {
-      // Default for catalog sync: all non-ecommerce categories ON.
-      // The whole point of this tool is to backfill DEs the property
-      // is missing. orderTracking stays off by default; callers who
-      // want it set { orderTracking: true } explicitly.
       pageContext: true,
       identity: true,
       targetProfile: true,
@@ -171,10 +305,11 @@ export async function syncPropertyCatalog(
     },
   });
 
-  // Bucket actually-newly-created vs already-existed
   const addedDes: Array<{ name: string; id: string }> = [];
   const skippedExistingDes: Array<{ name: string; id: string }> = [];
+  const updatedNamesSet = new Set(updatedDes.map((u) => u.name));
   for (const item of desRes.created) {
+    if (updatedNamesSet.has(item.name)) continue; // already accounted for
     if (existingDeIdsByName.has(item.name)) {
       skippedExistingDes.push({ name: item.name, id: item.id });
     } else {
@@ -182,7 +317,6 @@ export async function syncPropertyCatalog(
     }
   }
 
-  // ── 2. Rules ──
   const rulesRes = await createStandardRules({
     propertyId: input.propertyId,
     alloyExtensionId: alloyExtId,
@@ -192,36 +326,77 @@ export async function syncPropertyCatalog(
     includeOrderRule: input.includeOrderRule ?? false,
   });
 
+  // Reclassify: rules that were deleted+recreated in this call get
+  // reported as `updated` rather than `added`.
+  const addedRules: Array<{
+    name: string;
+    ruleId: string;
+    components: number;
+  }> = [];
+  for (const r of rulesRes.created) {
+    // If we deleted a rule earlier this call, we won't find it in the
+    // pre-call existing map (we cleared the entry). Treat any rule
+    // named "All Pages - Target WebSDK - Page Load" as an update in
+    // update mode, since we know we deleted it.
+    if (
+      updateMode === "update" &&
+      r.name === "All Pages - Target WebSDK - Page Load"
+    ) {
+      updatedRules.push(r);
+    } else {
+      addedRules.push(r);
+    }
+  }
+
   // ── 3. Next-steps text ──
+  const totalChanges =
+    addedDes.length +
+    updatedDes.length +
+    addedRules.length +
+    updatedRules.length;
   const next_steps: string[] = [];
-  if (addedDes.length === 0 && rulesRes.created.length === 0) {
+  if (totalChanges === 0) {
     next_steps.push(
-      "Property is already in sync with the v1.3 catalog. No changes made."
+      "Property is already in sync with the current catalog. No changes made."
     );
   } else {
+    const bits: string[] = [];
+    if (addedDes.length) bits.push(`${addedDes.length} DE(s) added`);
+    if (updatedDes.length) bits.push(`${updatedDes.length} DE(s) updated`);
+    if (addedRules.length) bits.push(`${addedRules.length} rule(s) added`);
+    if (updatedRules.length)
+      bits.push(`${updatedRules.length} rule(s) updated`);
+    next_steps.push(bits.join(", ") + ".");
     next_steps.push(
-      `Added ${addedDes.length} data element(s) and ${rulesRes.created.length} rule(s).`
+      "Run create_dev_library next so the updated resources are included in the next build."
     );
     next_steps.push(
-      "Run create_dev_library next so the new resources are included in the next build, then update the embed code on your site if the dev library script URL changed."
+      "Run validate_tags_property afterward to confirm the current baseline is in place."
     );
-    next_steps.push(
-      "Run validate_tags_property afterward to confirm the v1.3 baseline (Page-Type DE, Send Event Data DE, Library Loaded event, Guided Events config) is in place."
-    );
+    if (updatedDes.length || updatedRules.length) {
+      next_steps.push(
+        "Note: PATCHed DEs preserved their resource IDs (library refs stay valid until next build). The page-load rule was recreated with a new ID — any library that referenced the old rule ID must be rebuilt via create_dev_library."
+      );
+    }
   }
-  void ALL_CATEGORIES; // referenced for future selective-sync UI work
+  void ALL_CATEGORIES;
 
   return {
     property_id: input.propertyId,
     before,
     data_elements: {
       added: addedDes,
+      updated: updatedDes,
       skipped_existing: skippedExistingDes,
     },
     rules: {
-      added: rulesRes.created,
+      added: addedRules,
+      updated: updatedRules,
       skipped_existing: rulesRes.skipped,
     },
     next_steps,
   };
 }
+
+// Re-exported for external consumers (v1.6+).
+export type { JsonApiResource, JsonApiSingleResponse };
