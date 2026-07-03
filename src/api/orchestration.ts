@@ -27,6 +27,7 @@ import { runFullValidation } from "./validation.js";
 import { config } from "../config.js";
 import type {
   DataElementSelection,
+  DataLayerFlavor,
   PageLoadCondition,
 } from "./templates.js";
 
@@ -65,6 +66,34 @@ export interface SetupInput {
   pageNamePath?: string;
   crmIdPath?: string;
   includeOrderDes?: boolean;
+  /**
+   * v1.5 — data-layer flavor of the target site. Determines how
+   * `Page - Name` and `User - CRM ID` DEs are generated:
+   *
+   *   • "ceddl" (default) — flat `digitalData.*` JS Variable DE. Works
+   *     when the site has a synchronous CEDDL data layer.
+   *   • "gtm" — push-based `dataLayer[]` traversal via custom-code DE.
+   *     For GTM-migrated sites. pageNamePath is the sub-path inside the
+   *     event (e.g. "page.name"), not the top-level global path.
+   *   • "acdl" — Adobe Client Data Layer via `getState()`. Requires ACDL
+   *     Helper extension or standalone adobeDataLayer at runtime.
+   *   • "custom" — pageNamePath / crmIdPath are treated as literal JS
+   *     expressions inside a custom-code DE. Escape hatch.
+   *
+   * Live-diagnose the site's actual flavor first (`discover_site` OR
+   * open the site + inspect `dataLayer` / `digitalData` / `adobeDataLayer`
+   * in browser console). Getting this wrong is silent — DEs return
+   * their default value ("unknown" / "") and audience targeting silently
+   * misses.
+   */
+  dataLayerFlavor?: DataLayerFlavor;
+  /**
+   * v1.5 — event name filter when dataLayerFlavor:"gtm". The DE code
+   * walks `dataLayer[]` newest-first looking for an entry with this
+   * `event` property, then reads pageNamePath inside it. Defaults to
+   * "pageView". Ignored for other flavors.
+   */
+  gtmEventName?: string;
   /**
    * v1.3 — categorical DE selection plus per-name overrides.
    * Defaults: all categories on except orderTracking. Set categories
@@ -282,6 +311,8 @@ export async function setupTargetWebsdk(
         "digitalData.user[0].profile[0].profileInfo.profileID",
       includeOrderDes: input.includeOrderDes ?? false,
       selection: input.dataElementSelection,
+      dataLayerFlavor: input.dataLayerFlavor,
+      gtmEventName: input.gtmEventName,
     });
     result.data_elements_created = des.total;
     progress.push(

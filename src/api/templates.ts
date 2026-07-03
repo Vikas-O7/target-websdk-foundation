@@ -174,6 +174,91 @@ export function deJsVariableSettings(path: string): string {
   return JSON.stringify({ path });
 }
 
+// ── Data-layer flavor support (v1.5) ────────────────────────
+//
+// Pre-v1.5 the standard DE catalog assumed CEDDL (a flat `digitalData`
+// object). Real-world enterprise sites use a mix:
+//   • ceddl  — flat `digitalData.page.pageInfo.pageName` (Adobe canonical)
+//   • acdl   — `adobeDataLayer.getState('page.name')` (Adobe Client Data Layer)
+//   • gtm    — push-based `dataLayer.push({event, page, ...})` — most common
+//              on sites that came from GTM, need array traversal not a path
+//   • custom — consultant supplies their own JS expressions
+//
+// JS Variable DEs (deJsVariableSettings) can only read a dot-notation
+// path — no expressions, no `.find()` calls, no null-safety. So the
+// non-CEDDL flavors need custom-code DEs that traverse the data
+// structure. This helper generates that code from an object path.
+export type DataLayerFlavor = "ceddl" | "acdl" | "gtm" | "custom";
+
+/**
+ * For GTM-style push-based dataLayers: walk the array backwards looking
+ * for the newest entry matching an event name, and traverse into it.
+ * If no event name given, scan every entry for the path (some GTM sites
+ * push without event names — like `dataLayer = [{page: {...}}]`).
+ */
+export function deGtmDataLayerLookup(opts: {
+  /** Dot-notation path inside the matched event, e.g. "page.name". */
+  path: string;
+  /** Optional GTM event name to filter on (e.g. "pageView"). Latest wins. */
+  eventName?: string;
+  /** Default value when nothing matches. Emitted as a JS literal. */
+  defaultValue?: string;
+}): string {
+  const parts = opts.path.split(".").filter(Boolean);
+  const walk = parts.map((p) => `?.[${JSON.stringify(p)}]`).join("");
+  const defaultLit = JSON.stringify(opts.defaultValue ?? "");
+  if (opts.eventName) {
+    return `try {
+  if (typeof dataLayer !== "undefined" && Array.isArray(dataLayer)) {
+    for (var i = dataLayer.length - 1; i >= 0; i--) {
+      var e = dataLayer[i];
+      if (e && e.event === ${JSON.stringify(opts.eventName)}) {
+        var v = e${walk};
+        if (v !== undefined && v !== null) return v;
+      }
+    }
+  }
+} catch(err) {}
+return ${defaultLit};`;
+  }
+  // No event filter — search every entry newest-first for the path.
+  return `try {
+  if (typeof dataLayer !== "undefined" && Array.isArray(dataLayer)) {
+    for (var i = dataLayer.length - 1; i >= 0; i--) {
+      var v = dataLayer[i]${walk};
+      if (v !== undefined && v !== null) return v;
+    }
+  }
+} catch(err) {}
+return ${defaultLit};`;
+}
+
+/**
+ * For ACDL sites: use the getState() helper. Requires the ACDL Helper
+ * extension OR the raw adobeDataLayer library to be present at runtime.
+ */
+export function deAcdlLookup(path: string, defaultValue: string = ""): string {
+  const defaultLit = JSON.stringify(defaultValue);
+  return `try {
+  if (typeof adobeDataLayer !== "undefined") {
+    if (typeof adobeDataLayer.getState === "function") {
+      var v = adobeDataLayer.getState(${JSON.stringify(path)});
+      if (v !== undefined && v !== null) return v;
+    }
+    // Fallback for pre-getState ACDL: walk newest-first
+    if (Array.isArray(adobeDataLayer)) {
+      var parts = ${JSON.stringify(path.split("."))};
+      for (var i = adobeDataLayer.length - 1; i >= 0; i--) {
+        var e = adobeDataLayer[i], cur = e;
+        for (var j = 0; j < parts.length && cur; j++) cur = cur[parts[j]];
+        if (cur !== undefined && cur !== null) return cur;
+      }
+    }
+  }
+} catch(err) {}
+return ${defaultLit};`;
+}
+
 export function deCustomCodeSettings(source: string): string {
   // The core::dataElements::custom-code schema accepts only `source`.
   // Adding `language: "javascript"` (which the spec suggested) is rejected
@@ -409,6 +494,33 @@ export interface StandardDeInput {
   includeOrderDes?: boolean;
   /** v1.3 selection map. */
   selection?: DataElementSelection;
+  /**
+   * v1.5 — data-layer flavor. Determines the DE source-code pattern for
+   * paths that need runtime traversal (Page - Name, User - CRM ID).
+   *
+   *   • "ceddl" (default) — treat pageNamePath / crmIdPath as dot-notation
+   *     JS variable paths; use JS Variable DE. Works when the site has a
+   *     flat `digitalData` object populated before Tags fires.
+   *   • "gtm" — the paths are treated as WITHIN a pushed event; DE code
+   *     walks `dataLayer[]` newest-first looking for the event matching
+   *     `gtmEventName` (defaults to "pageView"), then reads the path.
+   *     Right choice for GTM-style push-based data layers.
+   *   • "acdl" — use Adobe Client Data Layer's `getState(path)` API with
+   *     a walk-array fallback. Requires either the ACDL Helper extension
+   *     or the standalone adobeDataLayer library on the page.
+   *   • "custom" — pageNamePath / crmIdPath are treated as literal JS
+   *     expressions inside a `return ...` custom-code DE. Escape hatch
+   *     for consultants with bespoke data-layer conventions.
+   *
+   * When flavor:"gtm", pageNamePath is the sub-path inside the event
+   * (e.g. "page.name"), NOT the top-level `dataLayer.page.name`.
+   */
+  dataLayerFlavor?: DataLayerFlavor;
+  /**
+   * v1.5 — GTM event name to filter on for push-based dataLayer lookup.
+   * Defaults to "pageView". Ignored when dataLayerFlavor !== "gtm".
+   */
+  gtmEventName?: string;
 }
 
 /**
@@ -434,14 +546,58 @@ export function standardDataElements(
   };
   const overrides = sel.overrides ?? {};
 
+  // v1.5 — helper: build a (descriptor, settings) pair for a data-layer
+  // path lookup, branching on flavor. For CEDDL we get a cheap JS Variable
+  // DE; other flavors need a custom-code DE that traverses at runtime.
+  const flavor: DataLayerFlavor = input.dataLayerFlavor ?? "ceddl";
+  const gtmEvent = input.gtmEventName ?? "pageView";
+  const dataLayerDe = (
+    path: string,
+    defaultValue: string
+  ): {
+    delegateDescriptorId: string;
+    extension: "core";
+    settings: string;
+  } => {
+    if (flavor === "ceddl") {
+      return {
+        delegateDescriptorId: CORE_DESCRIPTORS.js_variable,
+        extension: "core",
+        settings: deJsVariableSettings(path),
+      };
+    }
+    if (flavor === "gtm") {
+      return {
+        delegateDescriptorId: CORE_DESCRIPTORS.custom_code_de,
+        extension: "core",
+        settings: deCustomCodeSettings(
+          deGtmDataLayerLookup({ path, eventName: gtmEvent, defaultValue })
+        ),
+      };
+    }
+    if (flavor === "acdl") {
+      return {
+        delegateDescriptorId: CORE_DESCRIPTORS.custom_code_de,
+        extension: "core",
+        settings: deCustomCodeSettings(deAcdlLookup(path, defaultValue)),
+      };
+    }
+    // "custom" — treat the path as a JS expression body
+    return {
+      delegateDescriptorId: CORE_DESCRIPTORS.custom_code_de,
+      extension: "core",
+      settings: deCustomCodeSettings(
+        `try { return ${path}; } catch(e) { return ${JSON.stringify(defaultValue)}; }`
+      ),
+    };
+  };
+
   // Full catalog with category tags. Order matters: DEs that reference
   // others by %name% must follow their dependencies in this array.
   const catalog: StandardDataElement[] = [
     {
       name: "Page - Name",
-      delegateDescriptorId: CORE_DESCRIPTORS.js_variable,
-      extension: "core",
-      settings: deJsVariableSettings(input.pageNamePath),
+      ...dataLayerDe(input.pageNamePath, "unknown"),
       storageDuration: "pageview",
       defaultValue: "unknown",
       category: "pageContext",
@@ -473,9 +629,7 @@ export function standardDataElements(
     },
     {
       name: "User - CRM ID",
-      delegateDescriptorId: CORE_DESCRIPTORS.js_variable,
-      extension: "core",
-      settings: deJsVariableSettings(input.crmIdPath),
+      ...dataLayerDe(input.crmIdPath, ""),
       storageDuration: "visitor",
       category: "identity",
     },
@@ -620,28 +774,63 @@ export function rcLibraryLoadedSettings(): string {
  *     add-to-cart) where you've already personalized at page-load and
  *     are just recording user actions.
  *
- * Schema fields (confirmed against adobe-alloy 2.37.0):
- *   - guidedEventsEnabled: boolean
- *   - guidedEvent: string — "personalizationRequest" or "analyticsRequest"
- *   - type: omitted; Adobe derives the right XDM eventType from the
- *     guided mode internally
- *   - xdm + data: still passed through as %DE name% refs
- *   - renderDecisions: kept; consumed by "personalizationRequest" mode
+ * Schema fields (confirmed by reading adobe/reactor-extension-alloy
+ * source in sendEventView.jsx — see the radioGroup on `guidedEvent`):
+ *   - guidedEventsEnabled: boolean — enables guided mode UI
+ *   - guidedEvent: "fetch" | "collect" — MAPS TO THE UI RADIO
+ *       • "fetch"   ↔ "Request personalization" (personalization request)
+ *       • "collect" ↔ "Collect analytics"       (analytics request)
+ *     NOTE: pre-v1.5 we sent "personalizationRequest" / "analyticsRequest"
+ *     — those STORE on the rule but the UI radio shows empty because the
+ *     values don't match. The alloy runtime silently defaulted to
+ *     personalization behavior. Fixed in v1.5.0.
+ *   - sendDisplayEvent: boolean — v1.5 addition. When renderDecisions:true
+ *     AND sendDisplayEvent:true, alloy auto-fires a display notification
+ *     for each rendered proposition (required for Target impression
+ *     reporting). We enable this by default in personalization mode.
+ *   - type: omitted; Adobe derives the right XDM eventType internally.
+ *   - xdm + data: passed through as %DE name% refs.
+ *   - renderDecisions: kept; only meaningful in fetch mode.
  */
 export type GuidedEventMode = "personalizationRequest" | "analyticsRequest";
+
+/**
+ * The public-API mode names map to the underlying alloy radio values:
+ *   "personalizationRequest" → "fetch"
+ *   "analyticsRequest"       → "collect"
+ * The public names are preserved so v1.4 orchestrator callers (including
+ * the `pageLoadConditions` and archetype code paths) keep working with
+ * the readable identifier.
+ */
+const GUIDED_EVENT_UI_VALUE: Record<GuidedEventMode, "fetch" | "collect"> = {
+  personalizationRequest: "fetch",
+  analyticsRequest: "collect",
+};
 
 export function rcGuidedSendEventSettings(opts: {
   xdmDeName: string;
   mode: GuidedEventMode;
   dataDeName?: string;
   renderDecisions?: boolean;
+  /**
+   * v1.5 — when true, alloy auto-fires a display notification for each
+   * rendered proposition. REQUIRED for Target impression reporting on
+   * auto-rendered offers. Defaults to true when the mode is
+   * "personalizationRequest" and renderDecisions is on; otherwise false.
+   */
+  sendDisplayEvent?: boolean;
 }): string {
+  const render = opts.renderDecisions ?? opts.mode === "personalizationRequest";
+  const sendDisplay =
+    opts.sendDisplayEvent ??
+    (opts.mode === "personalizationRequest" && render);
   const settings: Record<string, unknown> = {
     instanceName: "alloy",
     guidedEventsEnabled: true,
-    guidedEvent: opts.mode,
+    guidedEvent: GUIDED_EVENT_UI_VALUE[opts.mode],
     xdm: `%${opts.xdmDeName}%`,
-    renderDecisions: opts.renderDecisions ?? opts.mode === "personalizationRequest",
+    renderDecisions: render,
+    sendDisplayEvent: sendDisplay,
     documentUnloading: false,
   };
   if (opts.dataDeName) settings.data = `%${opts.dataDeName}%`;
