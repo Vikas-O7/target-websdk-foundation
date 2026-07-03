@@ -85,6 +85,18 @@ export interface DiscoveryReport {
     pageNamePath: string;
     crmIdPath: string;
     consentMode: "in" | "pending";
+    /**
+     * v1.5 — the data-layer flavor the site appears to use. Thread this
+     * into setup_target_websdk's `dataLayerFlavor` param so the standard
+     * DEs generate the right traversal code.
+     */
+    dataLayerFlavor: "ceddl" | "acdl" | "gtm" | "custom" | "none";
+    /**
+     * v1.5 — recommended GTM event name to filter on (only meaningful
+     * when dataLayerFlavor === "gtm"). Guessed from what the analyzer
+     * saw in the HTML; consultant should verify.
+     */
+    gtmEventName?: string;
     notes: string[];
   };
   warnings: string[];
@@ -109,7 +121,15 @@ function detectDataLayer(html: string): {
   const evidence: string[] = [];
   const isAcdl = /\b(window\.)?adobeDataLayer\b/.test(html);
   const isCeddl = /\b(window\.)?digitalData\b/.test(html);
-  const isGtm = /\b(window\.)?dataLayer\s*=/.test(html) || GTM_PATTERN.test(html);
+  // v1.5 — catch push-based GTM data layers too. Pre-v1.5 the regex
+  // only matched `dataLayer = [...]` (assignment); real GTM-migrated
+  // sites use `dataLayer.push({...})` OR pre-declare `window.dataLayer
+  // = window.dataLayer || []` then push into it. Match any of these.
+  const isGtm =
+    /\b(window\.)?dataLayer\s*=/.test(html) ||
+    /\b(window\.)?dataLayer\s*\.\s*push\s*\(/.test(html) ||
+    /\b(window\.)?dataLayer\s*\[/.test(html) ||
+    GTM_PATTERN.test(html);
   const isTealium = /\butag_data\b/.test(html);
 
   if (isAcdl) evidence.push("adobeDataLayer reference found");
@@ -282,6 +302,7 @@ export async function discoverSite(
         pageNamePath: "digitalData.page.pageInfo.pageName",
         crmIdPath: "digitalData.user[0].profile[0].profileInfo.profileID",
         consentMode: "in",
+        dataLayerFlavor: "none",
         notes: [],
       },
       warnings: [`Could not fetch ${url}: ${(e as Error).message}`],
@@ -308,23 +329,50 @@ export async function discoverSite(
   const pageType = detectPageType(url, html);
 
   // Build recommended setup based on detection
+  // v1.5 — pageNamePath / crmIdPath semantics now depend on the flavor.
+  // For CEDDL the path is a JS variable path; for GTM it's the sub-path
+  // inside the pushed event; for ACDL it's the getState() key path.
   let pageNamePath = "digitalData.page.pageInfo.pageName";
   let crmIdPath = "digitalData.user[0].profile[0].profileInfo.profileID";
+  let recommendedFlavor: "ceddl" | "acdl" | "gtm" | "custom" | "none" = "ceddl";
+  let gtmEventName: string | undefined;
   const recNotes: string[] = [];
 
   if (dataLayerFlavor === "acdl") {
-    pageNamePath = "adobeDataLayer.find(e => e.event === 'page-loaded').page.name";
-    crmIdPath = "adobeDataLayer.find(e => e.event === 'user-loaded').user.profileID";
+    recommendedFlavor = "acdl";
+    pageNamePath = "page.name";
+    crmIdPath = "user.profileID";
     recNotes.push(
-      "ACDL data layer detected. The default DE paths assume CEDDL — override pageNamePath and crmIdPath to match your ACDL event/key shape. The ACDL Helper extension on Tags makes path lookups easier."
+      "ACDL data layer detected. Set setup_target_websdk's dataLayerFlavor:'acdl' — DEs will call adobeDataLayer.getState(path) with a walk-array fallback. Update pageNamePath / crmIdPath to your site's actual key shape."
     );
-  } else if (dataLayerFlavor === "gtm" || dataLayerFlavor === "tealium") {
+  } else if (dataLayerFlavor === "gtm") {
+    recommendedFlavor = "gtm";
+    // Best-guess sub-paths — consultant should verify from a real push.
+    pageNamePath = "page.name";
+    crmIdPath = "user.profileID";
+    // Best-guess GTM event name. GTM defaults to "gtm.load"; sites that
+    // wrote their own pushes commonly use "pageView" or "page_view".
+    gtmEventName = "pageView";
     recNotes.push(
-      `${dataLayerFlavor.toUpperCase()} data layer detected. Default DE paths assume Adobe CEDDL — you'll need to override pageNamePath and crmIdPath to match the actual data layer schema of this site.`
+      "GTM-style push-based dataLayer detected. Set setup_target_websdk's dataLayerFlavor:'gtm' — DEs will walk dataLayer[] newest-first looking for entries matching gtmEventName, then read the sub-path. Verify gtmEventName ('pageView' by default) matches your site's actual push event names."
     );
-  } else if (dataLayerFlavor === "none") {
+  } else if (dataLayerFlavor === "tealium") {
+    recommendedFlavor = "custom";
+    pageNamePath = "utag_data.page_name";
+    crmIdPath = "utag_data.customer_id";
     recNotes.push(
-      "No data layer detected. The standard DEs will return 'unknown' / empty values, and Target activities targeting page name or user ID will not work correctly. Add a data layer to the site or override the paths."
+      "Tealium data layer detected. Use setup_target_websdk's dataLayerFlavor:'custom' — pageNamePath and crmIdPath will be treated as literal JS expressions (e.g. 'utag_data.page_name')."
+    );
+  } else if (dataLayerFlavor === "custom") {
+    recommendedFlavor = "custom";
+    recNotes.push(
+      "Custom data layer detected. Use setup_target_websdk's dataLayerFlavor:'custom' — pageNamePath / crmIdPath will be treated as literal JS expressions. Inspect window in browser console to find the right expression."
+    );
+  } else {
+    // "none" or unknown
+    recommendedFlavor = "none";
+    recNotes.push(
+      "No data layer detected in the served HTML. The site may inject the data layer via JS after first paint — capture from a real browser session and set dataLayerFlavor + paths explicitly. Without a data layer, standard DEs return 'unknown' / empty values and audience targeting won't work."
     );
   }
 
@@ -397,6 +445,8 @@ export async function discoverSite(
       pageNamePath,
       crmIdPath,
       consentMode,
+      dataLayerFlavor: recommendedFlavor,
+      gtmEventName,
       notes: recNotes,
     },
     warnings,

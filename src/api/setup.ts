@@ -44,6 +44,7 @@ import {
   buildCondition,
   type PageLoadCondition,
   type DataElementSelection,
+  type DataLayerFlavor,
   ALLOY_CONFIG_DESCRIPTOR,
   type WebSdkSettingsInput,
 } from "./templates.js";
@@ -503,6 +504,14 @@ export interface CreateStandardDesInput {
    * (e.g. identity off when there are no authenticated users).
    */
   selection?: DataElementSelection;
+  /**
+   * v1.5 — data-layer flavor. Passed through to `standardDataElements`.
+   * Determines how the `Page - Name` and `User - CRM ID` DEs read from
+   * the page's data layer. Default "ceddl" preserves pre-v1.5 behavior.
+   */
+  dataLayerFlavor?: DataLayerFlavor;
+  /** v1.5 — GTM event name filter, only meaningful when flavor:"gtm". */
+  gtmEventName?: string;
 }
 
 export async function createStandardDataElements(
@@ -518,6 +527,8 @@ export async function createStandardDataElements(
     orderIdPath: input.orderIdPath,
     orderTotalPath: input.orderTotalPath,
     includeOrderDes: input.includeOrderDes,
+    dataLayerFlavor: input.dataLayerFlavor,
+    gtmEventName: input.gtmEventName,
     selection: input.selection,
   });
 

@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.0] - 2026-07-03
+
+Real-site hardening release. Three fixes prompted by live-testing the v1.4 setup against `luma.enablementadobe.com` from CX Coworker: the Send Event action was leaving the guided-event radio unselected in the Tags UI, no display notification was firing for Target impression tracking, and the data-layer support was CEDDL-only despite most real enterprise sites using GTM push-based dataLayers. **Tool count unchanged: 28. Test count: 64 → 83.**
+
+### Fixed — Guided event schema
+
+- **`guidedEvent` values now match what Adobe's Tags UI expects.** The extension source (adobe/reactor-extension-alloy, `sendEventView.jsx`) reveals the radio group binds to `guidedEvent: "fetch" | "collect"`. Pre-v1.5 we sent `"personalizationRequest"` / `"analyticsRequest"` — the settings persisted correctly but the UI radio showed empty. The alloy runtime silently defaulted to personalization behavior, so activities usually still worked; the visual "unselected radio" was the tell. Public API remains `GuidedEventMode = "personalizationRequest" | "analyticsRequest"` — the mapping to UI values is now handled internally.
+- **`sendDisplayEvent: true` added to Send Event settings** for personalization mode. Required for Target impression reporting on auto-rendered offers. Previously omitted, so auto-render worked but impression counts under-counted (Adobe Target auto-tracks display for HTML/JSON offers only when this flag is set OR the client manually fires `sendEvent({propositions})` after rendering).
+
+### Added — Data-layer flavor support
+
+- **`dataLayerFlavor` param on `setup_target_websdk`** (and threaded through `standardDataElements` + orchestrator + discovery). Four flavors:
+  - `"ceddl"` *(default, pre-v1.5 behavior)* — flat `digitalData.*` JS Variable DE. Right choice for Adobe-canonical CEDDL sites.
+  - `"gtm"` — push-based `dataLayer[]` traversal via custom-code DE. The DE walks `dataLayer[]` newest-first looking for entries matching `gtmEventName` (default `"pageView"`), then reads `pageNamePath` as a sub-path inside that event. Fixes the entire class of sites migrated from GTM.
+  - `"acdl"` — Adobe Client Data Layer via `getState(path)` with a walk-array fallback. Works with the ACDL Helper extension OR the standalone `adobeDataLayer` library.
+  - `"custom"` — `pageNamePath` / `crmIdPath` treated as literal JS expressions. Escape hatch for bespoke conventions.
+- **`gtmEventName` param** — event-name filter for GTM flavor. Defaults to `"pageView"`. Common alternatives: `"page_view"`, `"gtm.load"`.
+- **New template helpers** (`deGtmDataLayerLookup`, `deAcdlLookup`) generate the flavor-specific custom-code DE source. Both are exported for consultants who want to build additional flavor-aware DEs.
+- **`discover_site` now catches push-based dataLayers.** Pre-v1.5 the regex only matched `dataLayer = […]` (assignment); real GTM-migrated sites use `dataLayer.push(…)`. New regex catches `.push()`, `dataLayer[…]` indexing, and the assignment form.
+- **`discover_site.recommended_setup` now includes `dataLayerFlavor` + optional `gtmEventName`**, so consultants can thread the discovery output directly into `setup_target_websdk` without translation.
+
+### Test infrastructure
+
+- **19 new tests** in `tests/data-layer-flavor.test.ts` (83 total, up from 64):
+  - Guided-event mode → UI value mapping (`personalizationRequest → fetch`, `analyticsRequest → collect`)
+  - `sendDisplayEvent` default logic + override
+  - Flavor branching in `standardDataElements` for all 4 flavors
+  - Runtime execution of GTM lookup code in a `vm.Context` — verifies the generated code actually returns the right value against a synthetic Luma-style push
+  - Runtime execution of ACDL lookup with `getState()` + array-walk fallback
+  - `discover_site` GTM detection against a synthetic push-based site
+
+### Real-site validation (Luma via CX Coworker)
+
+Live-tested via CX Coworker against `luma.enablementadobe.com`. Surfaced 3 bugs, all fixed in this release:
+
+1. **Guided event radio unselected in Tags UI** — my documentation for the field values was wrong; verified against the extension source and corrected.
+2. **No display notification** — added `sendDisplayEvent: true` for personalization mode.
+3. **Data elements pointing at ghost paths** — Luma uses GTM push-based `dataLayer`, not CEDDL `digitalData`. Full flavor support added.
+
+### Migration notes
+
+- **Fully backward-compatible for CEDDL sites.** `dataLayerFlavor` defaults to `"ceddl"`; pre-v1.5 setups continue to generate identical DE source code. Existing v1.4.x properties don't need updating.
+- **For pre-v1.5 properties with the wrong `guidedEvent` value**: delete the page-load rule via the Tags UI and re-run `sync_property_catalog`, OR use `setup_target_websdk` on a fresh property. The old value is harmless (Reactor accepts it and alloy defaults to fetch mode) but the UI will show the radio unselected.
+- **For GTM sites previously set up with `pageNamePath: "digitalData.page.pageInfo.pageName"`**: same remediation — delete the rule + DEs, re-run with `dataLayerFlavor: "gtm"` and `pageNamePath: "page.name"` (relative to the pushed event).
+
+---
+
 ## [1.4.1] - 2026-07-01
 
 Hygiene release. No new tools, no behavior changes for end users. **Tool count unchanged: 28.**

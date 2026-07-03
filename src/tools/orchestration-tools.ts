@@ -65,10 +65,24 @@ export function registerOrchestrationTools(server: McpServer) {
       // Data elements
       pageNamePath: z
         .string()
-        .default("digitalData.page.pageInfo.pageName"),
+        .default("digitalData.page.pageInfo.pageName")
+        .describe("Path to the page name. Semantics depend on dataLayerFlavor: CEDDL/ACDL/custom expect a dot-notation lookup; GTM expects a path INSIDE a pushed event object (e.g. \"page.name\"). Default assumes CEDDL — override for GTM/ACDL sites."),
       crmIdPath: z
         .string()
-        .default("digitalData.user[0].profile[0].profileInfo.profileID"),
+        .default("digitalData.user[0].profile[0].profileInfo.profileID")
+        .describe("Path to CRM ID. Same flavor-dependent semantics as pageNamePath."),
+      dataLayerFlavor: z
+        .enum(["ceddl", "acdl", "gtm", "custom"])
+        .default("ceddl")
+        .describe(
+          "v1.5 — Data-layer flavor of the target site. 'ceddl' (default): flat digitalData JS Variable DE. 'gtm': push-based dataLayer[] traversal via custom-code DE — pageNamePath and crmIdPath are treated as sub-paths inside the matching pushed event. 'acdl': Adobe Client Data Layer via getState(). 'custom': paths treated as JS expressions. Live-diagnose the site's actual flavor first — wrong choice fails silently (DEs return defaults, audience targeting misses)."
+        ),
+      gtmEventName: z
+        .string()
+        .default("pageView")
+        .describe(
+          "v1.5 — When dataLayerFlavor:'gtm', the DE walks dataLayer[] newest-first looking for entries with this `event` property. Change to your site's page-view event name (common: 'pageView', 'page_view', 'gtm.load')."
+        ),
       includeOrderDes: z.boolean().default(false),
       dataElementSelection: z
         .object({
