@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.6.0] - 2026-07-03
+
+**Retrofit-fix support.** Solves the class of problem where a property was set up with an earlier-version template (wrong `dataLayerFlavor`, pre-v1.5 `guidedEvent` value, etc.) and the consultant couldn't fix it in place — `sync_property_catalog` used to skip every existing resource by name. **Tool count unchanged: 28.**
+
+### Added
+
+- **`resourceUpdateMode` param on `sync_property_catalog`.** Two values:
+  - `"skip"` *(default)* — pre-v1.6 behavior. Only add missing DEs/rules; leave existing untouched.
+  - `"update"` — **PATCH** existing DEs' settings in-place to match the current template (resource IDs preserved so library refs stay valid until the next build). The page-load rule is **DELETE+re-CREATED** (rule component-level PATCH is deferred as a v1.7 feature; the current MVP replaces the whole rule).
+- **`dataLayerFlavor` + `gtmEventName` params on `sync_property_catalog`.** Threaded through to both the create and update paths, so update-mode PATCHes generate flavor-appropriate DE source code.
+
+### Why this exists
+
+Real-site testing surfaced the workflow gap: a first setup uses defaults (`dataLayerFlavor: "ceddl"`), turns out the site is GTM push-based, second call with correct flavor `dataLayerFlavor: "gtm"` reports every DE as "already existed" and skips them. The property stayed broken because the tool had no notion of "update to current template." Now it does.
+
+### Behavior notes
+
+- **PATCHed DEs preserve their resource IDs.** Any library that already references the DE keeps working with the previously-published revision. The updated head is picked up on the NEXT `create_dev_library` call (revision-model semantics).
+- **The page-load rule is deleted + recreated with a new resource ID.** Any library that referenced the old rule ID must be rebuilt via `create_dev_library`.
+- **Only the standard catalog is touched.** Custom DEs and custom rules the consultant added via the Reactor UI are never affected by sync — `sync_property_catalog` only knows about the resources the MCP itself generates.
+- **`resourceUpdateMode: "skip"` is unchanged from v1.5** — fully backward-compatible, existing scripts don't need changes.
+
+### Not in this release (deferred to v1.7)
+
+- **`resourceUpdateMode: "recreate"`** — DELETE + CREATE for DEs. Riskier because DELETE on a DE currently referenced by a published library revision has tenant-specific semantics we haven't tested. PATCH covers the common case.
+- **Rule component-level PATCH** — updating a specific rule_component (e.g. just the Send Event action's settings) without touching the rest of the rule. Would preserve rule IDs. Deferred until we have a use case that needs to preserve custom conditions on a standard rule.
+- **`resourceUpdateMode` on `setup_target_websdk` orchestrator** — currently only exposed via `sync_property_catalog`. Adding it to the full orchestrator is straightforward; adding when a real use case appears.
+
+### Migration notes
+
+- Fully backward-compatible. Every pre-v1.6 caller works unchanged (`resourceUpdateMode` defaults to `"skip"`).
+- To fix a property broken by pre-v1.5 templates (wrong `guidedEvent` value, CEDDL paths on a GTM site, etc.), call `sync_property_catalog` with `resourceUpdateMode: "update"` + your current flavor + paths. Then re-run `create_dev_library` to publish.
+
+---
+
 ## [1.5.0] - 2026-07-03
 
 Real-site hardening release. Three fixes prompted by live-testing the v1.4 setup against `luma.enablementadobe.com` from CX Coworker: the Send Event action was leaving the guided-event radio unselected in the Tags UI, no display notification was firing for Target impression tracking, and the data-layer support was CEDDL-only despite most real enterprise sites using GTM push-based dataLayers. **Tool count unchanged: 28. Test count: 64 → 83.**
