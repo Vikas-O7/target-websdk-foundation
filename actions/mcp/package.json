@@ -1,0 +1,8 @@
+{
+  "name": "target-websdk-foundation-action-mcp",
+  "version": "1.6.0",
+  "private": true,
+  "type": "module",
+  "main": "index.mjs",
+  "description": "Adobe App Builder action wrapper — bridges Adobe I/O Runtime to target-websdk-foundation's Node HTTP handler."
+}

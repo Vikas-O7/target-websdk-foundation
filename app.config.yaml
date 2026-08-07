@@ -1,0 +1,56 @@
+# Adobe App Builder / I/O Runtime deployment config.
+#
+# This config lives alongside the Vercel config (vercel.json) — the two
+# deploys are independent and share the same underlying business logic
+# via build/index-http.js. Neither replaces the other; consultants can
+# pick whichever hosting model their team prefers.
+#
+# Deploy: `aio app deploy` from the repo root. Requires:
+#   1. `@adobe/aio-cli` installed  (npm install -g @adobe/aio-cli)
+#   2. `aio login`                 (browser OAuth — one-time)
+#   3. An App Builder workspace with I/O Runtime service added
+#   4. `.aio` config file written (aio picks the workspace + namespace)
+#
+# See docs/app-builder-setup.md for the full runbook.
+
+application:
+  actions: actions
+  web: yes
+  runtimeManifest:
+    packages:
+      target-websdk-foundation:
+        license: Apache-2.0
+        actions:
+          mcp:
+            # Points at the action wrapper that adapts I/O Runtime's
+            # params-in / object-out shape to the shared HTTP handler.
+            function: actions/mcp/index.mjs
+            # `web: 'yes'` exposes the action as a public HTTPS URL
+            # (adobeioruntime.net). Combined with require-adobe-auth: no,
+            # anyone can POST — auth happens per-request via the
+            # X-Adobe-* headers, same as the Vercel deploy.
+            web: 'yes'
+            runtime: nodejs:20
+            annotations:
+              # No Adobe IMS auth at the runtime layer — the MCP handles
+              # tenant credentials via custom request headers so each
+              # CX Coworker user connects with their own Adobe creds.
+              require-adobe-auth: false
+              # `final` prevents param injection at invoke time — the
+              # runtime settings below are locked.
+              final: true
+            limits:
+              # 300s = max for I/O Runtime Enterprise tier. If you're on
+              # standard tier, drop this to 60000 (60s) — library builds
+              # that take longer will time out but the rest of the tool
+              # surface works.
+              timeout: 300000
+              memorySize: 512
+              # Log limit 10MB — enough for verbose tool responses.
+              logs: 10
+            inputs:
+              # Force `MCP_TRANSPORT=http` on every invocation, same as
+              # the Vercel env var. This is what tells src/config.ts to
+              # skip stdio-mode env validation and instead read per-tenant
+              # credentials from the X-Adobe-* request headers.
+              MCP_TRANSPORT: http
